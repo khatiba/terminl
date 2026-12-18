@@ -694,6 +694,189 @@ static void handleNotifyOSC(id emulator, int number, NSString *s) {
     dispatch_async(dispatch_get_main_queue(), ^{ postNotification(tab, title, body); });
 }
 
+// OSC 9;4 progress (ConEmu, also Windows Terminal and Ghostty): ESC ] 9 ; 4 ; <state> ; <percent> BEL
+//   state 0 clear, 1 normal (percent 0-100), 2 error, 3 indeterminate, 4 paused/warning.
+// Shown as a ring in the tab (NSWindowTab.accessoryView: each Terminal tab is its own window, and the ring is
+// only visible while the tab bar is) and as a bar on the Dock icon for the most urgent tab:
+// error > paused > normal (lowest percent) > indeterminate.
+// Cleared after 15 s without an update, because a program that dies mid-way never sends state 0.
+typedef NS_ENUM(NSInteger, TerminlProgressState) {
+    TerminlProgressNone, TerminlProgressNormal, TerminlProgressError, TerminlProgressIndeterminate, TerminlProgressPaused,
+};
+static const NSTimeInterval kProgressTimeout = 15;
+static const void *kProgressKey = &kProgressKey;
+static NSHashTable *progressTabs;  // TTTabController (weak) with progress showing
+
+// Error and paused with no percentage fill the whole ring or bar.
+static NSInteger progressShown(TerminlProgressState s, NSInteger percent) {
+    return s == TerminlProgressNormal || percent > 0 ? percent : 100;
+}
+
+static NSColor *progressColor(TerminlProgressState s) {
+    return s == TerminlProgressError ? NSColor.systemRedColor : s == TerminlProgressPaused ? NSColor.systemYellowColor : NSColor.controlAccentColor;
+}
+
+@interface TerminlProgress : NSObject
+@property TerminlProgressState state;
+@property NSInteger percent;
+@property NSUInteger generation;
+@end
+@implementation TerminlProgress
+@end
+
+@interface TerminlProgressView : NSView
+@property TerminlProgressState state;
+@property NSInteger percent;
+@property (strong) NSProgressIndicator *spinner;
+@end
+@implementation TerminlProgressView
+- (instancetype)initWithFrame:(NSRect)frame {
+    if ((self = [super initWithFrame:frame])) {
+        _spinner = [[NSProgressIndicator alloc] initWithFrame:NSInsetRect(self.bounds, 1, 1)];
+        _spinner.style = NSProgressIndicatorStyleSpinning;
+        _spinner.controlSize = NSControlSizeSmall;
+        _spinner.indeterminate = YES;
+        _spinner.displayedWhenStopped = NO;
+        [self addSubview:_spinner];
+        [self.widthAnchor constraintEqualToConstant:frame.size.width].active = YES;
+        [self.heightAnchor constraintEqualToConstant:frame.size.height].active = YES;
+    }
+    return self;
+}
+- (void)refresh {
+    if (self.state == TerminlProgressIndeterminate) [self.spinner startAnimation:nil];
+    else [self.spinner stopAnimation:nil];
+    self.toolTip = self.state == TerminlProgressIndeterminate ? @"Working…" : [NSString stringWithFormat:@"%ld%%%@", (long)self.percent,
+        self.state == TerminlProgressError ? @" (error)" : self.state == TerminlProgressPaused ? @" (paused)" : @""];
+    self.needsDisplay = YES;
+}
+- (void)drawRect:(NSRect)dirty {
+    if (self.state == TerminlProgressIndeterminate || self.state == TerminlProgressNone) return;
+    CGFloat lw = 2;
+    NSRect r = NSInsetRect(self.bounds, 2 + lw / 2, 2 + lw / 2);
+    NSBezierPath *track = [NSBezierPath bezierPathWithOvalInRect:r];
+    track.lineWidth = lw;
+    [NSColor.tertiaryLabelColor setStroke];
+    [track stroke];
+    NSPoint c = NSMakePoint(NSMidX(r), NSMidY(r));
+    NSBezierPath *arc = [NSBezierPath bezierPath];
+    CGFloat end = 90 - 360.0 * progressShown(self.state, self.percent) / 100;
+    [arc appendBezierPathWithArcWithCenter:c radius:NSWidth(r) / 2 startAngle:90 endAngle:end clockwise:YES];
+    arc.lineWidth = lw;
+    arc.lineCapStyle = NSLineCapStyleRound;
+    [progressColor(self.state) setStroke];
+    [arc stroke];
+}
+@end
+
+@interface TerminlDockView : NSView
+@property TerminlProgressState state;
+@property NSInteger percent;
+@end
+@implementation TerminlDockView
+- (void)drawRect:(NSRect)dirty {
+    NSRect b = self.bounds;
+    [NSApp.applicationIconImage drawInRect:b];
+    NSRect bar = NSMakeRect(NSWidth(b) * 0.16, NSHeight(b) * 0.15, NSWidth(b) * 0.68, NSHeight(b) * 0.09);
+    CGFloat radius = NSHeight(bar) / 2;
+    [[NSColor colorWithWhite:0 alpha:0.55] setFill];
+    [[NSBezierPath bezierPathWithRoundedRect:bar xRadius:radius yRadius:radius] fill];
+    NSRect fill = NSInsetRect(bar, 2, 2);
+    if (self.state == TerminlProgressIndeterminate) {
+        [[NSColor.controlAccentColor colorWithAlphaComponent:0.5] setFill];
+    } else {
+        fill.size.width = MAX(NSHeight(fill), NSWidth(fill) * progressShown(self.state, self.percent) / 100);
+        [progressColor(self.state) setFill];
+    }
+    [[NSBezierPath bezierPathWithRoundedRect:fill xRadius:NSHeight(fill) / 2 yRadius:NSHeight(fill) / 2] fill];
+}
+@end
+
+static NSWindow *tabWindow(id tab) {
+    NSWindowController *wc = [tab respondsToSelector:@selector(windowController)] ? [tab valueForKey:@"windowController"] : nil;
+    return wc.window;
+}
+
+static void updateTabProgress(id tab, TerminlProgress *p) {
+    NSWindow *w = tabWindow(tab);
+    if (![w respondsToSelector:@selector(tab)]) return;
+    TerminlProgressView *v = [w.tab.accessoryView isKindOfClass:TerminlProgressView.class] ? (id)w.tab.accessoryView : nil;
+    if (p.state == TerminlProgressNone) {
+        if (v) w.tab.accessoryView = nil;
+        return;
+    }
+    if (!v) w.tab.accessoryView = v = [[TerminlProgressView alloc] initWithFrame:NSMakeRect(0, 0, 16, 16)];
+    v.state = p.state;
+    v.percent = p.percent;
+    [v refresh];
+}
+
+static void updateDockProgress(void) {
+    static const int rank[] = {0, 2, 4, 1, 3};  // indexed by TerminlProgressState
+    TerminlProgress *best = nil;
+    for (id tab in progressTabs) {
+        TerminlProgress *p = objc_getAssociatedObject(tab, kProgressKey);
+        if (!p || p.state == TerminlProgressNone) continue;
+        if (!best || rank[p.state] > rank[best.state] || (p.state == best.state && p.percent < best.percent)) best = p;
+    }
+    NSDockTile *tile = NSApp.dockTile;
+    if (!best) {
+        if (tile.contentView) { tile.contentView = nil; [tile display]; }
+        return;
+    }
+    TerminlDockView *v = [tile.contentView isKindOfClass:TerminlDockView.class] ? (id)tile.contentView : nil;
+    if (!v) tile.contentView = v = [[TerminlDockView alloc] initWithFrame:NSMakeRect(0, 0, tile.size.width, tile.size.height)];
+    if (v.state == best.state && v.percent == best.percent && tile.contentView == v) return;
+    v.state = best.state;
+    v.percent = best.percent;
+    [tile display];
+}
+
+static void setTabProgress(id tab, TerminlProgressState state, NSInteger percent) {
+    TerminlProgress *p = objc_getAssociatedObject(tab, kProgressKey);
+    if (!p) {
+        if (state == TerminlProgressNone) return;
+        p = [TerminlProgress new];
+        objc_setAssociatedObject(tab, kProgressKey, p, OBJC_ASSOCIATION_RETAIN);
+    }
+    if (!progressTabs) progressTabs = [NSHashTable weakObjectsHashTable];
+    NSUInteger gen = ++p.generation;
+    BOOL changed = p.state != state || p.percent != percent;
+    p.state = state;
+    p.percent = percent;
+    if (state == TerminlProgressNone) [progressTabs removeObject:tab];
+    else {
+        [progressTabs addObject:tab];
+        __weak id weakTab = tab;
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(kProgressTimeout * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            id t = weakTab;
+            TerminlProgress *q = t ? objc_getAssociatedObject(t, kProgressKey) : nil;
+            if (q && q.generation == gen) setTabProgress(t, TerminlProgressNone, 0);
+        });
+    }
+    if (!changed) return;  // programs often repeat the same value many times a second
+    updateTabProgress(tab, p);
+    updateDockProgress();
+}
+
+// s is the text after "9;", i.e. "4;<state>;<percent>".
+static void handleProgressOSC(id emulator, NSString *s) {
+    id tab = oscControllerIvar ? object_getIvar(emulator, oscControllerIvar) : nil;
+    NSArray<NSString *> *parts = [s componentsSeparatedByString:@";"];
+    NSInteger state = parts.count > 1 ? parts[1].integerValue : 0;
+    if (!tab || state < TerminlProgressNone || state > TerminlProgressPaused) return;
+    TerminlProgress *old = objc_getAssociatedObject(tab, kProgressKey);
+    BOOL hasPercent = parts.count > 2 && parts[2].length;
+    NSInteger percent = MIN(MAX(hasPercent ? parts[2].integerValue : 0, 0), 100);
+    // Error and paused without a percentage keep the bar where it was.
+    if (!hasPercent && (state == TerminlProgressError || state == TerminlProgressPaused) && old) percent = old.percent;
+    if (state == TerminlProgressIndeterminate || state == TerminlProgressNone) percent = 0;
+#ifdef TERMINL_DEBUG
+    fprintf(stderr, "progress state=%ld percent=%ld\n", (long)state, (long)percent);
+#endif
+    setTabProgress(tab, state, percent);
+}
+
 static void performOSC(id self, SEL _cmd) {
     const int *params = (const int *)((char *)(__bridge void *)self + ivar_getOffset(oscParamsIvar));
     NSString *s = object_getIvar(self, oscStringIvar);
@@ -710,7 +893,8 @@ static void performOSC(id self, SEL _cmd) {
             }
         }
     }
-    if ((params[0] == 9 || params[0] == 777) && s.length) handleNotifyOSC(self, params[0], [s copy]);
+    if (params[0] == 9 && ([s hasPrefix:@"4;"] || [s isEqualToString:@"4"])) handleProgressOSC(self, [s copy]);
+    else if ((params[0] == 9 || params[0] == 777) && s.length) handleNotifyOSC(self, params[0], [s copy]);
     ((void (*)(id, SEL))origPerformOSC)(self, _cmd);
 }
 

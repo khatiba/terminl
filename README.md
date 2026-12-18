@@ -59,6 +59,19 @@ printf '\e]777;notify;Deploy;prod finished\a'      # explicit title and body
 
 A notification only appears when that tab isn't the one in front. Clicking it brings the tab forward. Terminal asks for notification permission on first launch. In tmux, wrap the sequence in tmux passthrough (`set -g allow-passthrough on`).
 
+### 8. OSC 9;4 progress
+
+Programs that report progress with the ConEmu sequence (also used by Windows Terminal and Ghostty) get a progress ring in their tab and a bar on the Dock icon:
+
+```sh
+printf '\e]9;4;1;40\a'   # 40%
+printf '\e]9;4;3\a'      # busy, no percentage
+printf '\e]9;4;2;70\a'   # error at 70% (red); 4 is paused (yellow)
+printf '\e]9;4;0\a'      # clear
+```
+
+The Dock shows the most urgent tab: error, then paused, then the lowest percentage. The ring only shows while the tab bar is visible. Progress clears itself after 15 s without an update, in case the program dies. In tmux, use passthrough as above.
+
 This small dylib patches Terminal.app but must make a copy, swizzle and re-sign, but other than that, it's stock Terminal.
 
 > [!WARNING]
